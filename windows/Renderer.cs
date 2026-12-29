@@ -21,6 +21,13 @@ sealed class Surface : IDisposable
         old = Native.SelectObject(dc, dib); bmp = new Bitmap(w, h, w * 4, PixelFormat.Format32bppPArgb, bits);
     }
     public unsafe void Clear() { var p = (uint*)bits; for (int i = 0; i < w * h; i++) p[i] = 0; }
+    public unsafe void Fade(double alpha)
+    {
+        int k = (int)Math.Round(256 * Math.Max(0, Math.Min(1, alpha)));
+        if (k >= 256) return;
+        var p = (byte*)bits; int n = w * h * 4;
+        for (int i = 0; i < n; i++) p[i] = (byte)((p[i] * k) >> 8);
+    }
     public void Dispose() { bmp.Dispose(); Native.SelectObject(dc, old); Native.DeleteObject(dib); Native.DeleteDC(dc); }
 }
 
@@ -106,21 +113,20 @@ sealed unsafe class Renderer
             if (!Try(f, to, scale, ox, oy)) { Reset(); if (!Try(f, to, scale, ox, oy)) throw new InvalidOperationException("The graphics driver stopped responding"); }
         }
     }
-    bool Try(RigFrame f, Surface to, float scale, float ox, float oy)
+    void SetupDraw(RigFrame f, int w, int h, float scale, float ox, float oy, IntPtr rtv)
     {
         var u = f.u; int n = Math.Min(100, f.prims.Count);
-        u.view.x = scale; u.view.y = to.h; u.view.z = n; u.headC.x -= ox; u.headC.y -= oy;
+        u.view.x = scale; u.view.y = h; u.view.z = n; u.headC.x -= ox; u.headC.y -= oy;
         Prim* pr = stackalloc Prim[100];
         for (int i = 0; i < n; i++)
         {
             var q = f.prims[i];
             q.a.x -= ox; q.a.y -= oy; q.b.x -= ox; q.b.y -= oy; q.sh.x -= ox; q.sh.y -= oy; q.sh.z -= ox; q.sh.w -= oy; pr[i] = q;
         }
-        Target t; try { t = For(to.w, to.h); } catch (InvalidOperationException) { return false; }
         var update = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, IntPtr, void*, uint, uint, void>)Fn(ctx, 48);
         update(ctx, cbU, 0, IntPtr.Zero, &u, 0, 0); update(ctx, cbP, 0, IntPtr.Zero, pr, 0, 0);
-        IntPtr rtv = t.rtv; IntPtr* cbs = stackalloc IntPtr[2]; cbs[0] = cbU; cbs[1] = cbP;
-        var v = new Viewport { w = to.w, h = to.h, max = 1 };
+        IntPtr* cbs = stackalloc IntPtr[2]; cbs[0] = cbU; cbs[1] = cbP;
+        var v = new Viewport { w = w, h = h, max = 1 };
         ((delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr*, IntPtr, void>)Fn(ctx, 33))(ctx, 1, &rtv, IntPtr.Zero);
         ((delegate* unmanaged[Stdcall]<IntPtr, uint, Viewport*, void>)Fn(ctx, 44))(ctx, 1, &v);
         ((delegate* unmanaged[Stdcall]<IntPtr, int, void>)Fn(ctx, 24))(ctx, 4);
@@ -128,11 +134,124 @@ sealed unsafe class Renderer
         ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, uint, void>)Fn(ctx, 9))(ctx, ps, IntPtr.Zero, 0);
         ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, IntPtr*, void>)Fn(ctx, 16))(ctx, 0, 2, cbs);
         ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, void>)Fn(ctx, 13))(ctx, 3, 0);
+    }
+    bool Try(RigFrame f, Surface to, float scale, float ox, float oy)
+    {
+        Target t; try { t = For(to.w, to.h); } catch (InvalidOperationException) { return false; }
+        SetupDraw(f, to.w, to.h, scale, ox, oy, t.rtv);
         ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, void>)Fn(ctx, 47))(ctx, t.staging, t.tex);
         Mapped m;
         if (((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, int, uint, Mapped*, int>)Fn(ctx, 14))(ctx, t.staging, 0, 1, 0, &m) < 0) return false;
         for (int y = 0; y < to.h; y++) System.Buffer.MemoryCopy((byte*)m.data + y * m.row, (byte*)to.bits + y * to.w * 4, to.w * 4, to.w * 4);
         ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, void>)Fn(ctx, 15))(ctx, t.staging, 0);
         return true;
+    }
+
+    // ---- DirectComposition support for the live overlay window ----
+    [DllImport("dcomp.dll")] static extern int DCompositionCreateDevice(IntPtr dxgiDevice, ref Guid iid, out IntPtr dcompDevice);
+    [StructLayout(LayoutKind.Sequential)] struct SwapChainDesc1 { public int w, h, format, stereo, sampleCount, sampleQuality; public uint usage; public int count, scaling, swapEffect, alphaMode; public uint flags; }
+
+    public DCompTarget CreateDComp(IntPtr hwnd)
+    {
+        lock (this) return new DCompTarget(this, hwnd);
+    }
+
+    public sealed class DCompTarget : IDisposable
+    {
+        readonly Renderer r; readonly IntPtr hwnd;
+        IntPtr dcomp, target, visual, swapChain, backTex, rtv;
+        int w, h;
+
+        internal DCompTarget(Renderer r, IntPtr hwnd)
+        {
+            this.r = r; this.hwnd = hwnd;
+            Init();
+        }
+        void Init()
+        {
+            var iidDxgiDev = new Guid("54ec77fa-1377-44e6-8c32-88fd5f44c84c");
+            var iidFactory2 = new Guid("50c83a1c-e072-4c48-87b0-3630fa36a6d0");
+            var iidDComp = new Guid("c37ea93a-e7aa-450d-b16f-9746cb0407f3");
+            IntPtr dxgiDev = IntPtr.Zero, adapter = IntPtr.Zero, factory = IntPtr.Zero;
+            try
+            {
+                Ok(((delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, int>)Fn(r.dev, 0))(r.dev, &iidDxgiDev, &dxgiDev), "IDXGIDevice");
+                Ok(((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)Fn(dxgiDev, 7))(dxgiDev, &adapter), "IDXGIAdapter");
+                Ok(((delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, int>)Fn(adapter, 6))(adapter, &iidFactory2, &factory), "IDXGIFactory2");
+                Ok(DCompositionCreateDevice(dxgiDev, ref iidDComp, out dcomp), "DCompositionCreateDevice");
+                var desc = new SwapChainDesc1 { w = 8, h = 8, format = 87, sampleCount = 1, usage = 0x20, count = 2, scaling = 0, swapEffect = 3, alphaMode = 1 };
+                IntPtr sc;
+                Ok(((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, SwapChainDesc1*, IntPtr, IntPtr*, int>)Fn(factory, 24))(factory, r.dev, &desc, IntPtr.Zero, &sc), "CreateSwapChainForComposition");
+                swapChain = sc;
+                IntPtr tgt, vis;
+                Ok(((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int, IntPtr*, int>)Fn(dcomp, 6))(dcomp, hwnd, 1, &tgt), "CreateTargetForHwnd");
+                target = tgt;
+                Ok(((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)Fn(dcomp, 7))(dcomp, &vis), "CreateVisual");
+                visual = vis;
+                Ok(((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)Fn(visual, 15))(visual, swapChain), "SetContent");
+                Ok(((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)Fn(target, 3))(target, visual), "SetRoot");
+                Ok(((delegate* unmanaged[Stdcall]<IntPtr, int>)Fn(dcomp, 3))(dcomp), "DComp Commit");
+                w = 8; h = 8; BindBuffers();
+            }
+            finally { Release(ref factory); Release(ref adapter); Release(ref dxgiDev); }
+        }
+        void BindBuffers()
+        {
+            var iidTex = new Guid("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
+            IntPtr tex, view;
+            Ok(((delegate* unmanaged[Stdcall]<IntPtr, uint, Guid*, IntPtr*, int>)Fn(swapChain, 9))(swapChain, 0, &iidTex, &tex), "SwapChain GetBuffer");
+            backTex = tex;
+            Ok(((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, IntPtr*, int>)Fn(r.dev, 9))(r.dev, backTex, IntPtr.Zero, &view), "SwapChain RTV");
+            rtv = view;
+        }
+        void EnsureSize(int nw, int nh)
+        {
+            if (nw == w && nh == h && backTex != IntPtr.Zero) return;
+            Release(ref rtv); Release(ref backTex);
+            Ok(((delegate* unmanaged[Stdcall]<IntPtr, uint, int, int, int, uint, int>)Fn(swapChain, 13))(swapChain, 2, nw, nh, 87, 0), "ResizeBuffers");
+            w = nw; h = nh; BindBuffers();
+        }
+        public void DrawDirect(RigFrame f, int nw, int nh, float scale, float ox, float oy)
+        {
+            lock (r)
+            {
+                try
+                {
+                    EnsureSize(nw, nh);
+                    r.SetupDraw(f, nw, nh, scale, ox, oy, rtv);
+                    Ok(((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, int>)Fn(swapChain, 8))(swapChain, 0, 0), "Present");
+                }
+                catch (InvalidOperationException) { Free(); r.Reset(); Init(); }
+            }
+        }
+        public void Upload(Surface s)
+        {
+            lock (r)
+            {
+                try
+                {
+                    EnsureSize(s.w, s.h);
+                    ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, IntPtr, void*, uint, uint, void>)Fn(r.ctx, 48))(r.ctx, backTex, 0, IntPtr.Zero, (void*)s.bits, (uint)(s.w * 4), 0);
+                    Ok(((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, int>)Fn(swapChain, 8))(swapChain, 0, 0), "Present");
+                }
+                catch (InvalidOperationException) { Free(); r.Reset(); Init(); }
+            }
+        }
+        public void Clear()
+        {
+            lock (r)
+            {
+                try
+                {
+                    EnsureSize(1, 1);
+                    float* zero = stackalloc float[4]; zero[0] = zero[1] = zero[2] = zero[3] = 0;
+                    ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, float*, void>)Fn(r.ctx, 50))(r.ctx, rtv, zero);
+                    Ok(((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, int>)Fn(swapChain, 8))(swapChain, 0, 0), "Present");
+                }
+                catch (InvalidOperationException) { Free(); r.Reset(); Init(); }
+            }
+        }
+        void Free() { Release(ref rtv); Release(ref backTex); Release(ref swapChain); Release(ref visual); Release(ref target); Release(ref dcomp); }
+        public void Dispose() { lock (r) Free(); }
     }
 }

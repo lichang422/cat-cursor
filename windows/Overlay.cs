@@ -13,13 +13,52 @@ class Layer : NativeWindow, IDisposable
     public Surface Canvas(int w, int h) { if (s == null || s.w != w || s.h != h) { s?.Dispose(); s = new Surface(w, h); } return s; }
     public void Present(int x, int y, double alpha)
     {
+        s.Fade(alpha);
         var at = new Native.POINT { x = x, y = y }; var zero = new Native.POINT(); var size = new Native.SIZE { w = s.w, h = s.h };
-        var b = new Native.BLEND { alpha = (byte)Math.Round(255 * Math.Max(0, Math.Min(1, alpha))), format = 1 };
+        var b = new Native.BLEND { alpha = 255, format = 1 };
         Native.UpdateLayeredWindow(Handle, IntPtr.Zero, ref at, ref size, s.dc, ref zero, 0, ref b, 2);
     }
     public void Show(bool on) => Native.ShowWindow(Handle, on ? 8 : 0);
-    public void Raise() => Native.SetWindowPos(Handle, (IntPtr)(-1), 0, 0, 0, 0, 0x413);        // other always-on-top windows may have covered us
+    public void Raise() => Native.SetWindowPos(Handle, (IntPtr)(-1), 0, 0, 0, 0, 0x013);        // other always-on-top windows may have covered us
     public void Dispose() { DestroyHandle(); s?.Dispose(); s = null; }
+}
+
+/// A DirectComposition see-through window that bypasses GDI UpdateLayeredWindow.
+class DCompLayer : NativeWindow, IDisposable
+{
+    readonly Renderer.DCompTarget dc; Surface s; int lx = int.MinValue, ly, lw, lh;
+    public DCompLayer()
+    {
+        CreateHandle(new CreateParams { Caption = "Cat Cursor layer", Style = unchecked((int)0x80000000), ExStyle = 0x00200000 | 0x80000 | 0x8 | 0x80 | 0x08000000 | 0x20 });
+        dc = Renderer.Shared.CreateDComp(Handle);
+    }
+    protected override void WndProc(ref Message m) { if (m.Msg == 0x84) { m.Result = (IntPtr)(-1); return; } base.WndProc(ref m); }
+    void Move(int x, int y, int w, int h)
+    {
+        if (x == lx && y == ly && w == lw && h == lh) return;
+        lx = x; ly = y; lw = w; lh = h;
+        Native.SetWindowPos(Handle, IntPtr.Zero, x, y, w, h, 0x014);
+    }
+    public Surface Canvas(int w, int h) { if (s == null || s.w != w || s.h != h) { s?.Dispose(); s = new Surface(w, h); } return s; }
+    public void Present(int x, int y, int w, int h, Animator a, Style st, float scale, float ox, float oy, double alpha, Action<Surface> watch = null)
+    {
+        Move(x, y, w, h);
+        bool pic = st.animal == Animal.picture;
+        if (watch == null && !pic && !Effects.Active(a) && alpha >= 0.999)
+        {
+            var f = Rig.Build(a.pose, st, a.heading + a.spin, a.eyes, a.act == Act.loading ? M.frac(a.time * 1.1f) : -1, a.time);
+            dc.DrawDirect(f, w, h, scale, ox, oy);
+            return;
+        }
+        var c = Canvas(w, h); Still.Live(c, a, st, scale, ox, oy);
+        watch?.Invoke(c);
+        c.Fade(alpha);
+        dc.Upload(c);
+    }
+    public void PresentBlank(int x, int y) { Move(x, y, 1, 1); dc.Clear(); }
+    public void Show(bool on) => Native.ShowWindow(Handle, on ? 8 : 0);
+    public void Raise() => Native.SetWindowPos(Handle, (IntPtr)(-1), 0, 0, 0, 0, 0x013);
+    public void Dispose() { dc.Dispose(); DestroyHandle(); s?.Dispose(); s = null; }
 }
 
 /// Hears clicks and scrolling anywhere on the screen. It never registers for the keyboard.
@@ -52,7 +91,8 @@ sealed class Ears : NativeWindow, IDisposable
 /// The cat on the screen. Runs on its own thread, so a busy settings window never makes it stutter.
 sealed class Overlay
 {
-    readonly Model model; Thread thread; volatile bool stop;
+    readonly Model model; readonly System.Windows.Threading.Dispatcher ui = System.Windows.Threading.Dispatcher.CurrentDispatcher;
+    Thread thread; volatile bool stop;
     readonly ConcurrentQueue<Action> todo = new ConcurrentQueue<Action>();
     public Follower follower; public Yarn yarn;
     public volatile bool HasYarn;
@@ -75,11 +115,12 @@ sealed class Overlay
     void Loop()
     {
         Native.timeBeginPeriod(1);
-        using (var win = new Layer(false)) using (var ears = new Ears())
+        var win = ui.Invoke(() => new DCompLayer());
+        try { using (var ears = new Ears())
         {
             yarn = new Yarn(); follower = new Follower();
             Native.GetCursorPos(out var at); double S = Native.Scale(at), before = 0, slow = 1, raise = 0, fade = 1, scripted = 0;
-            follower.jump(new P2(at.x / S + 60, -at.y / S + 30)); win.Canvas(8, 8).Clear(); win.Present(at.x, at.y, 0); win.Show(true);
+            follower.jump(new P2(at.x / S + 60, -at.y / S + 30)); win.PresentBlank(at.x, at.y); win.Show(true);
             float? volume = SystemVolume.Read(), said = null; bool busy = false, menu = false, typing = false, away = false, swapped = false, deaf = false; uint lastInput = 0; string pointer = "";
             var clock = System.Diagnostics.Stopwatch.StartNew();
             while (!stop)
@@ -100,7 +141,7 @@ sealed class Overlay
                     menu = Native.GetGUIThreadInfo(0, ref gt) && (gt.flags & 0x14) != 0;
                     away = script == null && Native.SHQueryUserNotificationState(out int q) == 0 && q == 3;       // a full-screen game
                     var hears = script == null ? hearing() : Hearing.all; deaf = hears != Hearing.all; away |= hears == Hearing.elsewhere;
-                    if (!away) win.Raise();     // the taskbar comes forward whenever it is used
+                    if (!away && !deaf) win.Raise();     // the taskbar comes forward whenever it is used
                 }
                 // Something was typed if Windows saw input and the mouse did nothing. No key is ever read.
                 // Windows hides clicks in administrator programs from us, so there the guess would be wrong.
@@ -130,10 +171,10 @@ sealed class Overlay
                 int left = (int)Math.Floor(x0), bottom = (int)Math.Ceiling(y0), w = (int)Math.Ceiling(Rig.CanvasW * z) + 1, h = (int)Math.Ceiling(Rig.CanvasH * z) + 1;
                 if (fade > 0.01 || script != null)
                 {
-                    var c = win.Canvas(w, h); Still.Live(c, follower.anim, model.Current, (float)z, (float)((left - x0) / z), (float)((y0 - bottom) / z));
-                    win.Present(left, bottom - h, fade * model.set.opacity); watch?.Invoke(scripted, c, follower);
+                    Action<Surface> wcb = watch == null ? (Action<Surface>)null : c => watch(scripted, c, follower);
+                    win.Present(left, bottom - h, w, h, follower.anim, model.Current, (float)z, (float)((left - x0) / z), (float)((y0 - bottom) / z), fade * model.set.opacity, wcb);
                 }
-                else win.Present(left, bottom - h, 0);
+                else win.PresentBlank(left, bottom - h);
                 yarn.Step(dt, at, m.left, S); HasYarn = yarn.Present;
 
                 // Napping costs next to nothing: drop the frame rate when little is happening.
@@ -145,6 +186,7 @@ sealed class Overlay
             }
             yarn.Remove();
         }
+        } finally { ui.BeginInvoke(new Action(win.Dispose)); }
     }
 }
 

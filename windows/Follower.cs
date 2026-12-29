@@ -122,7 +122,7 @@ sealed class Follower
             if (act == Act.sleep && anim.t > 3 && dist < 90 * k) anim.play(Act.wake);
             else anim.play(unit > (act == Act.run ? 190 : 260) ? Act.run : Act.walk);
         }
-        else if (m.busy) anim.play(Act.loading);
+        else if (m.busy && idle < 10) anim.play(Act.loading);
         else if (act == Act.sleep && idle < 0.1) anim.play(Act.wake);
         else if (idle > (toy == Plaything.none ? 40 : 80) && allowSleep) anim.play(Act.sleep);
         else if (toy != Plaything.none && calm > playFrom)
