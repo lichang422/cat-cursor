@@ -5,34 +5,18 @@ using System.Drawing.Drawing2D;
 using System.Threading;
 using System.Windows.Forms;
 
-/// A see-through window that always stays on top.
-class Layer : NativeWindow, IDisposable
-{
-    Surface s;
-    public Layer(bool clickable) => CreateHandle(new CreateParams { Caption = "Cat Cursor layer", Style = unchecked((int)0x80000000), ExStyle = 0x80000 | 0x8 | 0x80 | 0x08000000 | (clickable ? 0 : 0x20) });
-    public Surface Canvas(int w, int h) { if (s == null || s.w != w || s.h != h) { s?.Dispose(); s = new Surface(w, h); } return s; }
-    public void Present(int x, int y, double alpha)
-    {
-        s.Fade(alpha);
-        var at = new Native.POINT { x = x, y = y }; var zero = new Native.POINT(); var size = new Native.SIZE { w = s.w, h = s.h };
-        var b = new Native.BLEND { alpha = 255, format = 1 };
-        Native.UpdateLayeredWindow(Handle, IntPtr.Zero, ref at, ref size, s.dc, ref zero, 0, ref b, 2);
-    }
-    public void Show(bool on) => Native.ShowWindow(Handle, on ? 8 : 0);
-    public void Raise() => Native.SetWindowPos(Handle, (IntPtr)(-1), 0, 0, 0, 0, 0x013);        // other always-on-top windows may have covered us
-    public void Dispose() { DestroyHandle(); s?.Dispose(); s = null; }
-}
-
 /// A DirectComposition see-through window that bypasses GDI UpdateLayeredWindow.
 class DCompLayer : NativeWindow, IDisposable
 {
-    readonly Renderer.DCompTarget dc; Surface s; int lx = int.MinValue, ly, lw, lh;
-    public DCompLayer()
+    readonly Renderer.DCompTarget dc; readonly bool clickable; Surface s; int lx = int.MinValue, ly, lw, lh;
+    public DCompLayer(bool clickable = false)
     {
-        CreateHandle(new CreateParams { Caption = "Cat Cursor layer", Style = unchecked((int)0x80000000), ExStyle = 0x00200000 | 0x80000 | 0x8 | 0x80 | 0x08000000 | 0x20 });
+        this.clickable = clickable;
+        int ex = 0x00200000 | 0x8 | 0x80 | 0x08000000 | (clickable ? 0 : 0x80000 | 0x20);
+        CreateHandle(new CreateParams { Caption = "Cat Cursor layer", Style = unchecked((int)0x80000000), ExStyle = ex });
         dc = Renderer.Shared.CreateDComp(Handle);
     }
-    protected override void WndProc(ref Message m) { if (m.Msg == 0x84) { m.Result = (IntPtr)(-1); return; } base.WndProc(ref m); }
+    protected override void WndProc(ref Message m) { if (!clickable && m.Msg == 0x84) { m.Result = (IntPtr)(-1); return; } base.WndProc(ref m); }
     void Move(int x, int y, int w, int h)
     {
         if (x == lx && y == ly && w == lw && h == lh) return;
@@ -40,6 +24,12 @@ class DCompLayer : NativeWindow, IDisposable
         Native.SetWindowPos(Handle, IntPtr.Zero, x, y, w, h, 0x014);
     }
     public Surface Canvas(int w, int h) { if (s == null || s.w != w || s.h != h) { s?.Dispose(); s = new Surface(w, h); } return s; }
+    public void Present(int x, int y, double alpha)
+    {
+        Move(x, y, s.w, s.h);
+        s.Fade(alpha);
+        dc.Upload(s);
+    }
     public void Present(int x, int y, int w, int h, Animator a, Style st, float scale, float ox, float oy, double alpha, Action<Surface> watch = null)
     {
         Move(x, y, w, h);
@@ -118,7 +108,7 @@ sealed class Overlay
         var win = ui.Invoke(() => new DCompLayer());
         try { using (var ears = new Ears())
         {
-            yarn = new Yarn(); follower = new Follower();
+            yarn = new Yarn(ui); follower = new Follower();
             Native.GetCursorPos(out var at); double S = Native.Scale(at), before = 0, slow = 1, raise = 0, fade = 1, scripted = 0;
             follower.jump(new P2(at.x / S + 60, -at.y / S + 30)); win.PresentBlank(at.x, at.y); win.Show(true);
             float? volume = SystemVolume.Read(), said = null; bool busy = false, menu = false, typing = false, away = false, swapped = false, deaf = false; uint lastInput = 0; string pointer = "";
@@ -193,29 +183,36 @@ sealed class Overlay
 /// A ball of yarn that lives on the screen. Drag it, throw it, or let the cat bump into it. Screen pixels, y down.
 sealed class Yarn
 {
-    sealed class Ball : Layer
+    sealed class Ball : DCompLayer
     {
         public Action grab, away; public Ball() : base(true) { }
         protected override void WndProc(ref Message m) { if (m.Msg == 0x201) grab(); else if (m.Msg == 0x204) { away(); return; } base.WndProc(ref m); }
     }
-    Ball win; double x, y, vx, vy, spin, lx, ly, S = 1; bool grabbed, gone, red;
+    readonly System.Windows.Threading.Dispatcher ui;
+    Ball win; double x, y, vx, vy, spin, lx, ly, S = 1; bool grabbed, red; volatile bool wantGrab, gone;
     const double R = 17;
+    public Yarn(System.Windows.Threading.Dispatcher ui) { this.ui = ui; }
     public bool Present => win != null;
-    public bool Moving => win != null && (grabbed || M.hypot(vx, vy) > 3);
+    public bool Moving => win != null && (grabbed || wantGrab || M.hypot(vx, vy) > 3);
 
     public void Toss()
     {
-        Native.GetCursorPos(out var p); S = Native.Scale(p); gone = false;
-        if (win == null) win = new Ball { grab = () => { grabbed = true; vx = vy = 0; }, away = () => gone = true };
+        Native.GetCursorPos(out var p); S = Native.Scale(p); gone = false; wantGrab = false;
+        if (win == null) win = ui.Invoke(() => new Ball { grab = () => wantGrab = true, away = () => gone = true });
         x = lx = p.x; y = ly = p.y; vx = M.random(380, 620) * (M.random(0, 1) < 0.5 ? 1 : -1) * S; vy = M.random(-300, 300) * S;
         Paint(); win.Show(true); win.Raise();
     }
-    public void Remove() { win?.Dispose(); win = null; grabbed = false; }
+    public void Remove()
+    {
+        var old = win; win = null; grabbed = false; wantGrab = false;
+        if (old != null) ui.BeginInvoke(new Action(old.Dispose));
+    }
 
     public void Step(double dt, Native.POINT p, bool held, double scale)
     {
         if (win == null) return;
         if (gone) { Remove(); return; }
+        if (wantGrab) { wantGrab = false; grabbed = true; vx = vy = 0; }
         double px = (p.x - lx) / dt, py = (p.y - ly) / dt, r = R * S; lx = p.x; ly = p.y; bool was = Moving;
         if (grabbed)
         {
